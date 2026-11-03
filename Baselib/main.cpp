@@ -15,6 +15,109 @@ void WINAPI ServiceCtrl(DWORD dwOpcode);
 SERVICE_STATUS_HANDLE    g_hServiceStatus;
 SERVICE_STATUS           g_Status;
 
+namespace
+{
+	const DWORD SERVICE_STOP_WAIT_HINT = 30000;
+	const DWORD SERVICE_STOP_REPORT_INTERVAL = 2000;
+
+	SRWLOCK g_serviceStatusLock = SRWLOCK_INIT;
+	volatile LONG g_stopRequested = 0;
+	HANDLE g_hStopRequestDone = NULL;
+	HANDLE g_hServiceShutdownDone = NULL;
+	HANDLE g_hStopProgressDone = NULL;
+
+	bool ReportServiceStatus(DWORD state, DWORD win32ExitCode = NO_ERROR,
+		DWORD serviceSpecificExitCode = 0, DWORD waitHint = 0)
+	{
+		if (g_hServiceStatus == NULL)
+		{
+			return true;
+		}
+
+		AcquireSRWLockExclusive(&g_serviceStatusLock);
+		const DWORD previousState = g_Status.dwCurrentState;
+		g_Status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+		g_Status.dwCurrentState = state;
+		g_Status.dwWin32ExitCode = win32ExitCode;
+		g_Status.dwServiceSpecificExitCode = serviceSpecificExitCode;
+
+		if (state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING)
+		{
+			g_Status.dwControlsAccepted = 0;
+			g_Status.dwWaitHint = waitHint;
+			if (previousState == state && g_Status.dwCheckPoint != 0)
+			{
+				++g_Status.dwCheckPoint;
+				if (g_Status.dwCheckPoint == 0)
+				{
+					g_Status.dwCheckPoint = 1;
+				}
+			}
+			else
+			{
+				g_Status.dwCheckPoint = 1;
+			}
+		}
+		else
+		{
+			g_Status.dwControlsAccepted = state == SERVICE_RUNNING
+				? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+				: 0;
+			g_Status.dwCheckPoint = 0;
+			g_Status.dwWaitHint = 0;
+		}
+
+		const BOOL result = SetServiceStatus(g_hServiceStatus, &g_Status);
+		ReleaseSRWLockExclusive(&g_serviceStatusLock);
+		return result != FALSE;
+	}
+
+	void ReportCurrentServiceStatus()
+	{
+		if (g_hServiceStatus == NULL)
+		{
+			return;
+		}
+
+		AcquireSRWLockExclusive(&g_serviceStatusLock);
+		SetServiceStatus(g_hServiceStatus, &g_Status);
+		ReleaseSRWLockExclusive(&g_serviceStatusLock);
+	}
+
+	DWORD WINAPI StopProgressThreadProc(LPVOID)
+	{
+		while (g_hServiceShutdownDone != NULL &&
+			WaitForSingleObject(g_hServiceShutdownDone, SERVICE_STOP_REPORT_INTERVAL) == WAIT_TIMEOUT)
+		{
+			ReportServiceStatus(SERVICE_STOP_PENDING, NO_ERROR, 0, SERVICE_STOP_WAIT_HINT);
+		}
+		if (g_hStopProgressDone != NULL)
+		{
+			SetEvent(g_hStopProgressDone);
+		}
+		return 0;
+	}
+
+	void CloseServiceRuntimeHandles()
+	{
+		if (g_hStopRequestDone != NULL)
+		{
+			CloseHandle(g_hStopRequestDone);
+			g_hStopRequestDone = NULL;
+		}
+		if (g_hServiceShutdownDone != NULL)
+		{
+			CloseHandle(g_hServiceShutdownDone);
+			g_hServiceShutdownDone = NULL;
+		}
+		if (g_hStopProgressDone != NULL)
+		{
+			CloseHandle(g_hStopProgressDone);
+			g_hStopProgressDone = NULL;
+		}
+	}
+}
+
 int main(int argc, char* pArgv[])
 {
 	Init();
@@ -44,7 +147,7 @@ int main(int argc, char* pArgv[])
 		}
 		else if (strArg.compare("-u") == 0)
 		{
-			// 卸载服务，调用ControlService执行SERVICE_CONTROL_STOP来通知
+			// 鍗歌浇鏈嶅姟锛岃皟鐢–ontrolService鎵цSERVICE_CONTROL_STOP鏉ラ�氱煡
 			UnInstall();
 		}
 		else
@@ -75,9 +178,10 @@ int main(int argc, char* pArgv[])
 void Init()
 {
 	g_hServiceStatus = NULL;
+	InterlockedExchange(&g_stopRequested, 0);
 	g_Status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;  
 	g_Status.dwCurrentState = SERVICE_START_PENDING;  
-	g_Status.dwControlsAccepted = SERVICE_ACCEPT_STOP;  
+	g_Status.dwControlsAccepted = 0;
 	g_Status.dwWin32ExitCode = 0;  
 	g_Status.dwServiceSpecificExitCode = 0;  
 	g_Status.dwCheckPoint = 0;  
@@ -86,7 +190,7 @@ void Init()
 
 bool Install()
 {
-	// 获取服务名称
+	// 鑾峰彇鏈嶅姟鍚嶇О
 	CServiceInstance* pRun = CServiceInstance::GetInstance();
 	if (pRun == NULL)
 	{
@@ -98,7 +202,7 @@ bool Install()
 		return false;
 	}
 
-	// 创建服务
+	// 鍒涘缓鏈嶅姟
 	SC_HANDLE hSCManager;
 	SC_HANDLE hService;
 	char szBinPath[MAX_PATH + 1] = {0};
@@ -131,7 +235,7 @@ bool Install()
 	}
 	printf("Service is installed successfully!\n");
 
-	// 修改服务描述
+	// 淇敼鏈嶅姟鎻忚堪
 	SERVICE_DESCRIPTION description = {0};
 	description.lpDescription = szDescription;
 	ChangeServiceConfig2(hService, SERVICE_CONFIG_DESCRIPTION, &description);
@@ -161,15 +265,57 @@ void WINAPI ServiceMain(DWORD dwArgc, LPTSTR* lpszArg)
 	if (g_hServiceStatus == NULL)
 		return;
 
-	g_Status.dwWin32ExitCode = S_OK;
-	g_Status.dwCurrentState = SERVICE_RUNNING;
-	if (!SetServiceStatus(g_hServiceStatus, &g_Status))
+	if (!ReportServiceStatus(SERVICE_START_PENDING, NO_ERROR, 0, SERVICE_STOP_WAIT_HINT))
 		return;
 
-	pRun->RunInstance();
+	g_hStopRequestDone = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (g_hStopRequestDone == NULL)
+	{
+		const DWORD errorCode = GetLastError();
+		ReportServiceStatus(SERVICE_STOPPED, errorCode);
+		CloseServiceRuntimeHandles();
+		return;
+	}
+	g_hServiceShutdownDone = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (g_hServiceShutdownDone == NULL)
+	{
+		const DWORD errorCode = GetLastError();
+		ReportServiceStatus(SERVICE_STOPPED, errorCode);
+		CloseServiceRuntimeHandles();
+		return;
+	}
+	g_hStopProgressDone = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (g_hStopProgressDone == NULL)
+	{
+		const DWORD errorCode = GetLastError();
+		ReportServiceStatus(SERVICE_STOPPED, errorCode);
+		CloseServiceRuntimeHandles();
+		return;
+	}
 
-	g_Status.dwCurrentState = SERVICE_STOPPED;
-	SetServiceStatus(g_hServiceStatus, &g_Status);
+	if (!ReportServiceStatus(SERVICE_RUNNING))
+	{
+		CloseServiceRuntimeHandles();
+		return;
+	}
+
+	const int runResult = pRun->RunInstance();
+
+	if (InterlockedCompareExchange(&g_stopRequested, 0, 0) != 0)
+	{
+		WaitForSingleObject(g_hStopRequestDone, INFINITE);
+	}
+
+	SetEvent(g_hServiceShutdownDone);
+	if (InterlockedCompareExchange(&g_stopRequested, 0, 0) != 0)
+	{
+		WaitForSingleObject(g_hStopProgressDone, INFINITE);
+	}
+
+	const DWORD win32ExitCode = runResult == 0 ? NO_ERROR : ERROR_SERVICE_SPECIFIC_ERROR;
+	const DWORD serviceSpecificExitCode = runResult == 0 ? 0 : static_cast<DWORD>(runResult);
+	ReportServiceStatus(SERVICE_STOPPED, win32ExitCode, serviceSpecificExitCode);
+	CloseServiceRuntimeHandles();
 }
 
 void WINAPI ServiceCtrl(DWORD dwOpcode)
@@ -181,14 +327,36 @@ void WINAPI ServiceCtrl(DWORD dwOpcode)
 	switch(dwOpcode)
 	{
 	case SERVICE_CONTROL_STOP:
+	case SERVICE_CONTROL_SHUTDOWN:
 		{
-			pRun->StopInstance();
+			if (InterlockedCompareExchange(&g_stopRequested, 1, 0) == 0)
+			{
+				ReportServiceStatus(SERVICE_STOP_PENDING, NO_ERROR, 0, SERVICE_STOP_WAIT_HINT);
+
+				HANDLE hStopProgressThread = CreateThread(NULL, 0, StopProgressThreadProc, NULL, 0, NULL);
+				if (hStopProgressThread != NULL)
+				{
+					CloseHandle(hStopProgressThread);
+				}
+				else
+				{
+					SetEvent(g_hStopProgressDone);
+				}
+
+				pRun->StopInstance();
+				SetEvent(g_hStopRequestDone);
+			}
+			else
+			{
+				ReportCurrentServiceStatus();
+			}
 		}
 		break;
 	case SERVICE_CONTROL_PAUSE:
 	case SERVICE_CONTROL_CONTINUE:
+		break;
 	case SERVICE_CONTROL_INTERROGATE:
-	case SERVICE_CONTROL_SHUTDOWN:
+		ReportCurrentServiceStatus();
 		break;
 	default:
 		break;

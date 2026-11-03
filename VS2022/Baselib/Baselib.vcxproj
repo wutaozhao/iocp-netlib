@@ -23,6 +23,7 @@
     <ClCompile Include="..\..\Baselib\LogManager.cpp" />
     <ClCompile Include="..\..\Baselib\main.cpp" />
     <ClCompile Include="..\..\Baselib\Markup.cpp" />
+    <ClCompile Include="..\..\Baselib\MessageQueue.cpp" />
     <ClCompile Include="..\..\Baselib\PackageQueue.cpp" />
     <ClCompile Include="..\..\Baselib\ServiceInstance.cpp" />
     <ClCompile Include="..\..\Baselib\SnmpStatistic.cpp" />
@@ -38,6 +39,7 @@
     <ClInclude Include="..\..\include\tool\FixedObjectPool.h" />
     <ClInclude Include="..\..\include\tool\LogManager.h" />
     <ClInclude Include="..\..\include\tool\Markup.h" />
+    <ClInclude Include="..\..\include\tool\MessageQueue.h" />
     <ClInclude Include="..\..\include\tool\PackageQueue.h" />
     <ClInclude Include="..\..\include\tool\Semaphore.h" />
     <ClInclude Include="..\..\include\tool\ServiceInstance.h" />

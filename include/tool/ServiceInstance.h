@@ -19,6 +19,7 @@ public:
 
 	virtual int RunInstance() = 0;
 
+	// Only signal RunInstance to stop and return promptly. Release resources before RunInstance returns.
 	virtual void StopInstance() = 0;
 
 	const char* GetServiceName() { return m_szServiceName; }
